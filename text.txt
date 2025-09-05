@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Mini Medieval Battle Royale</title>
+<style>
+  html, body { height:100%; margin:0; background:#0b0d10; font-family:system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, sans-serif; color:#e8edf3; }
+  #ui { position:fixed; inset:0; pointer-events:none; }
+  #wrap { display:flex; height:100%; }
+  #left { flex:1; display:flex; align-items:center; justify-content:center; }
+  #right { width:320px; max-width:35vw; border-left:1px solid #1b2026; padding:14px; box-sizing:border-box; background:#0d1116; }
+  canvas { width: min(100vw - 320px, 100vh); height: min(100vw - 320px, 100vh); background:#15202b; border-right:1px solid #1b2026; display:block; }
+  h1 { font-size:18px; margin:0 0 8px; color:#f0f6fc; }
+  .bar { height:14px; background:#1f2a36; border-radius:8px; overflow:hidden; margin:8px 0 12px; }
+  .fill { height:100%; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  .pill { padding:4px 8px; border-radius:999px; background:#11161d; border:1px solid #1e2a36; font-size:12px; }
+  .legend { font-size:12px; opacity:0.85; line-height:1.3; }
+  .kbd { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; background:#0f141a; border:1px solid #2a3643; padding:1px 6px; border-radius:6px; }
+  .box { border:1px solid #1e2a36; border-radius:10px; padding:10px; background:#0f141a; margin:10px 0; }
+  .tiny { font-size:12px; opacity:.8 }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="left">
+    <canvas id="game" width="1200" height="1200"></canvas>
+  </div>
+  <aside id="right">
+    <h1>Mini Medieval Battle Royale</h1>
+    <div class="legend">
+      <div class="row">
+        <span class="pill">Move: <span class="kbd">W A S D</span></span>
+        <span class="pill">Aim: Mouse</span>
+        <span class="pill">Attack: <span class="kbd">LMB</span></span>
+        <span class="pill">Interact / Pull sword: <span class="kbd">E</span></span>
+        <span class="pill">Use bandage: <span class="kbd">Q</span></span>
+        <span class="pill">Drop sword: <span class="kbd">R</span></span>
+      </div>
+      <div class="box">
+        Objective: Loot swords and armor, heal with bandages, and stay inside the safe circle.
+        The storm hurts! Last fighter standing wins.
+      </div>
+      <div class="box tiny" id="log"></div>
+      <div class="box">
+        <div><strong>Rarities</strong></div>
+        <div class="row" id="rarityLegend"></div>
+      </div>
+      <div class="box tiny">
+        Tip: “Sword in the Stone” shrines glint on the map — press <span class="kbd">E</span> nearby for a random sword (better color = more damage).
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- HUD overlay -->
+<svg id="ui" viewBox="0 0 1200 1200" preserveAspectRatio="xMidYMid slice">
+  <!-- Will be populated from JS for bars & messages -->
+</svg>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+
+  // ---------- GAME CONSTANTS ----------
+  const MAP_RADIUS = 520;             // play area radius
+  const STORM_START = MAP_RADIUS + 140;
+  const STORM_END = 140;              // final circle radius
+  const STORM_PHASES = 6;             // number of shrinks
+  const STORM_WAIT = 8_000;           // ms between shrinks
+  const STORM_MOVE_TIME = 12_000;     // ms per shrink movement
+  const STORM_DPS = 8;                // damage per second outside circle
+
+  const PLAYER_SPEED = 2.2;
+  const BOT_SPEED = 1.9;
+  const ATTACK_COOLDOWN = 450;        // ms between swings
+  const ATTACK_RANGE = 42;            // melee arc reach
+  const ATTACK_ARC = Math.PI * 0.75;  // arc width
+  const BANDAGE_HEAL = 25;
+  const BANDAGE_USE_TIME = 1200;      // ms to apply
+  const PICKUP_RADIUS = 26;
+  const MAX_BANDAGES = 5;
+
+  const ARMOR_TIERS = [
+    {name:'None', max:0, color:'#7a8694'},
+    {name:'Leather', max:40, color:'#9c6b3c'},
+    {name:'Chain', max:70, color:'#9aa2a9'},
+    {name:'Plate', max:100, color:'#bcc5cf'}
+  ];
+
+  const RARITIES = [
+    {name:'Common',    dmg:10, color:'#9aa2a9'},
+    {name:'Uncommon',  dmg:14, color:'#5fb46b'},
+    {name:'Rare',      dmg:18, color:'#4aa1ff'},
+    {name:'Epic',      dmg:24, color:'#b070ff'},
+    {name:'Legendary', dmg:32, color:'#ffb84d'}
+  ];
+
+  // Populate rarity legend UI
+  const rarityLegend = document.getElementById('rarityLegend');
+  RARITIES.forEach(r => {
+    const span = document.createElement('span');
+    span.className = 'pill';
+    span.textContent = `${r.name} (DMG ${r.dmg})`;
+    span.style.borderColor = r.color;
+    span.style.color = r.color;
+    rarityLegend.appendChild(span);
+  });
+
+  // ---------- UTIL ----------
+  const rand = (a,b)=>Math.random()*(b-a)+a;
+  const irand = (a,b)=>Math.floor(rand(a,b+1));
+  const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+  const dist = (a,b)=>Math.hypot(a.x-b.x, a.y-b.y);
+  const now = ()=>performance.now();
+
+  function log(msg) {
+    const el = document.getElementById('log');
+    el.innerHTML = `${new Date().toLocaleTimeString()} — ${msg}<br>` + el.innerHTML;
+  }
+
+  // ---------- WORLD / LOCATIONS ----------
+  const center = {x: W/2, y: H/2};
+  const medievalPlaces = [
+    {name:'Castle Keep', x:center.x-220, y:center.y-180, r:70},
+    {name:'Market Square', x:center.x+190, y:center.y-130, r:60},
+    {name:'Blacksmith', x:center.x-280, y:center.y+140, r:50},
+    {name:'Old Abbey', x:center.x+220, y:center.y+180, r:60},
+    {name:'Harbor', x:center.x, y:center.y+260, r:65},
+    {name:'Forest Gate', x:center.x-10, y:center.y-300, r:55}
+  ];
+
+  const stones = medievalPlaces.map(p => ({x:p.x + irand(-30,30), y:p.y + irand(-30,30), r:18, used:false}));
+
+  // ---------- ENTITIES ----------
+  let entities = [];
+  let projectiles = []; // (unused but easy to extend)
+  let loot = [];        // bandages & armor pieces on ground
+
+  function makeFighter(isPlayer=false) {
+    const angle = rand(0, Math.PI*2);
+    const radius = rand(MAP_RADIUS-40, MAP_RADIUS-5);
+    const spawn = {x:center.x + Math.cos(angle)*radius, y:center.y + Math.sin(angle)*radius};
+    return {
+      id: Math.random().toString(36).slice(2),
+      name: isPlayer ? 'You' : `Bot ${irand(100,999)}`,
+      x: spawn.x, y: spawn.y, r: 14,
+      dir: 0,
+      speed: isPlayer ? PLAYER_SPEED : BOT_SPEED,
+      hp: 100, maxHp: 100,
+      bandages: 2 + irand(0,2),
+      applyingBandage: 0, // timestamp until done
+      armorTier: 0, armor: 0, maxArmor: 0,
+      sword: null, // {rarity:int}
+      lastSwing: -9999,
+      alive: true,
+      isPlayer
+    };
+  }
+
+  // ---------- LOOT ----------
+  function dropLoot(x,y,kind,extra={}) {
+    loot.push({id: Math.random(), x, y, kind, ...extra, r: 10, pulse: rand(0,Math.PI*2)});
+  }
+
+  function randomSword() {
+    // weighted toward lower rarities
+    const roll = Math.random();
+    if (roll < 0.38) return 0;
+    if (roll < 0.68) return 1;
+    if (roll < 0.86) return 2;
+    if (roll < 0.96) return 3;
+    return 4;
+  }
+
+  function spawnWorldLoot() {
+    // scatter bandages & armor near locations
+    medievalPlaces.forEach(p=>{
+      for (let i=0;i<irand(2,4);i++) {
+        dropLoot(p.x+irand(-p.r,p.r), p.y+irand(-p.r,p.r), 'bandage');
+      }
+      // some armor pieces
+      const tier = irand(1,3);
+      dropLoot(p.x+irand(-p.r,p.r), p.y+irand(-p.r,p.r), 'armor', {tier});
+    });
+  }
+
+  // ---------- STORM ----------
+  let circle = {
+    x: center.x,
+    y: center.y,
+    r: STORM_START,
+    targetR: STORM_START,
+    phase: 0,
+    moving: false,
+    phaseEndWait: now() + STORM_WAIT
+  };
+
+  function updateStorm(t) {
+    if (circle.phase >= STORM_PHASES) return;
+
+    if (!circle.moving && t >= circle.phaseEndWait) {
+      circle.moving = true;
+      circle.phase++;
+      circle.targetR = MAP_RADIUS - ( (MAP_RADIUS - STORM_END) * (circle.phase/STORM_PHASES) );
+      circle.moveStart = t;
+      circle.moveEnd = t + STORM_MOVE_TIME;
+      // random small shift each phase
+      circle.tx = clamp(circle.x + irand(-80,80), center.x-60, center.x+60);
+      circle.ty = clamp(circle.y + irand(-80,80), center.y-60, center.y+60);
+      circle.sx = circle.x; circle.sy = circle.y; circle.sr = circle.r;
+      log(`The circle is shrinking! Phase ${circle.phase}/${STORM_PHASES}`);
+    }
+
+    if (circle.moving) {
+      const k = clamp((t - circle.moveStart)/(circle.moveEnd - circle.moveStart), 0, 1);
+      circle.x = circle.sx + (circle.tx - circle.sx)*k;
+      circle.y = circle.sy + (circle.ty - circle.sy)*k;
+      circle.r = circle.sr + (circle.targetR - circle.sr)*k;
+      if (k >= 1) {
+        circle.moving = false;
+        circle.phaseEndWait = t + STORM_WAIT;
+      }
+    }
+  }
+
+  function insideCircle(e) {
+    return Math.hypot(e.x - circle.x, e.y - circle.y) <= circle.r - 2;
+  }
+
+  // ---------- INPUT ----------
+  const keys = {};
+  window.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true; });
+  window.addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; });
+
+  const mouse = {x:W/2, y:H/2, down:false};
+  canvas.addEventListener('mousemove', e=>{
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    mouse.x = (e.clientX - rect.left) * scaleX;
+    mouse.y = (e.clientY - rect.top) * scaleY;
+  });
+  canvas.addEventListener('mousedown', ()=>mouse.down=true);
+  canvas.addEventListener('mouseup', ()=>mouse.down=false);
+
+  // ---------- COMBAT ----------
+  function trySwing(f) {
+    const t = now();
+    if (t - f.lastSwing < ATTACK_COOLDOWN) return false;
+    if (!f.sword) return false;
+    f.lastSwing = t;
+
+    // compute attack arc
+    const aim = Math.atan2(mouse.y - f.y, mouse.x - f.x);
+    f.dir = f.isPlayer ? aim : f.dir;
+
+    entities.forEach(other=>{
+      if (!other.alive || other.id===f.id) return;
+      const d = dist(f, other);
+      if (d > ATTACK_RANGE + other.r) return;
+      const ang = Math.atan2(other.y - f.y, other.x - f.x);
+      let diff = Math.atan2(Math.sin(ang - f.dir), Math.cos(ang - f.dir));
+      if (Math.abs(diff) <= ATTACK_ARC/2) {
+        // damage with simple armor absorption: armor takes damage first
+        const dmg = RARITIES[f.sword.rarity].dmg;
+        let remaining = dmg;
+        if (other.armor > 0) {
+          const absorbed = Math.min(other.armor, Math.floor(remaining));
+          other.armor -= absorbed;
+          remaining -= absorbed * 0.7; // armor absorbs at 70% efficiency
+        }
+        other.hp -= Math.ceil(remaining);
+        if (other.hp <= 0) {
+          other.alive = false;
+          // drop their items
+          if (other.sword) dropLoot(other.x, other.y, 'sword', {rarity: other.sword.rarity});
+          if (other.bandages>0) {
+            for (let i=0;i<Math.min(other.bandages,3);i++) dropLoot(other.x+irand(-8,8), other.y+irand(-8,8), 'bandage');
+          }
+          if (other.armorTier>0) dropLoot(other.x+irand(-8,8), other.y+irand(-8,8), 'armor', {tier: other.armorTier});
+          log(`${f.name} eliminated ${other.name}.`);
+        }
+      }
+    });
+    return true;
+  }
+
+  function useBandage
